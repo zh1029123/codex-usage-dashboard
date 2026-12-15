@@ -1,0 +1,20 @@
+{
+  "name": "codex-usage-dashboard",
+  "version": "1.0.0",
+  "description": "本机 Codex 用量分析与额度监控",
+  "scripts": {
+    "start": "TZ=Asia/Shanghai node --import tsx server.mjs",
+    "test": "TZ=Asia/Shanghai node --import tsx --test tests/*.test.mjs",
+    "report": "TZ=Asia/Shanghai node ccusage.mjs"
+  },
+  "type": "module",
+  "dependencies": {
+    "ccusage": "20.0.51",
+    "tsx": "4.23.15",
+    "ws": "8.21.3"
+  },
+  "private": true,
+  "engines": {
+    "node": ">=24"
+  }
+}

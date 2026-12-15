@@ -1,0 +1,5 @@
+{
+  "tracker": {"version":"0.1.0","commit":"4a98ff5aed4cc2af62c27585fabdcc356b761e52"},
+  "monitor": {"version":"0.5.4","commit":"dc759adc4280f7cd10607cb1cf06f656de56f405"},
+  "ccusage": {"version":"20.0.51","commit":"225896dbc139164ef6580144fbafea77fd6cd9d6"}
+}

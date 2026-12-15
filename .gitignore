@@ -1,0 +1,27 @@
+# Only source, documentation, and reviewed installation scripts are tracked.
+*
+!/.gitignore
+!/README.md
+!/DEPLOY.md
+!/package.json
+!/package-lock.json
+!/versions.json
+!/deploy
+!/analysis.mjs
+!/ccusage.mjs
+!/config.mjs
+!/history.mjs
+!/quota.mjs
+!/scan.mjs
+!/server.mjs
+!/store.mjs
+!/web/
+!/web/app.js
+!/web/index.html
+!/web/style.css
+!/ops/
+!/ops/patch-monitor.py
+!/ops/check-share.py
+!/tests/
+!/tests/core.test.mjs
+!/tests/smoke.test.mjs

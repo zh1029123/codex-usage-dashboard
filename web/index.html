@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>Codex 用量</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main-content">跳到正文</a>
+  <aside class="side" aria-label="侧栏">
+    <a class="brand" href="#overview" aria-label="Codex 用量总览"><span class="mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round"><path d="M5 18v-5m7 5V5m7 13V9"/></svg></span><span>Codex 用量</span></a>
+    <nav class="navigation" id="navigation" aria-label="主导航"></nav>
+    <div class="side-foot"><strong>北京时间</strong><small>每分钟自动刷新</small></div>
+  </aside>
+  <main id="main-content" tabindex="-1">
+    <header class="top">
+      <h1 id="crumb">用量总览</h1>
+      <div class="actions">
+        <a href="#system" id="connection" class="live"><i></i>正在连接</a>
+        <button type="button" class="control" id="refresh" aria-label="刷新" title="获取最新记录">刷新</button>
+        <button type="button" class="control" id="theme" title="切换深色模式" aria-pressed="false">深色</button>
+      </div>
+    </header>
+    <div class="frame">
+      <div id="banner" aria-live="polite"></div>
+      <section id="view" aria-busy="true">
+        <div class="skeleton-grid"><div></div><div></div><div></div></div>
+      </section>
+    </div>
+    <footer class="footer"><span>Codex 用量</span><span>北京时间 · 每分钟自动刷新</span></footer>
+  </main>
+  <dialog id="details" aria-labelledby="dialog-title"><div class="dialog-head"><h2 id="dialog-title">会话详情</h2><button class="control" id="close">关闭</button></div><div id="dialog-body"></div></dialog>
+</body>
+</html>

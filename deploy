@@ -1,0 +1,483 @@
+#!/usr/bin/env python3
+"""Install a private, per-user copy of the dashboard. No elevated privileges."""
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import signal
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.error import URLError
+from urllib.request import ProxyHandler, build_opener, urlopen
+
+ROOT = Path(__file__).resolve().parent
+NODE_VERSION = '24.21.0'
+# nodejs.org/dist/v24.21.0/SHASUMS256.txt
+NODE_HASHES = {
+    'linux-x64': 'fd8e59d5a511510f6a298afb548f18c7d2b1be404d8b4a27d94fbe49f56cb2d6',
+    'linux-arm64': '6ad1325edbdb5649c379b75a237147a666c95d4f9ae8d340fef2d1575d289ad2',
+    'darwin-x64': '1462cb3b3046b815cf8ea436d3da450ec1a9f11dac7e5a46b0ada5305d7e8097',
+    'darwin-arm64': 'bed7eea5325e1108f32ce5228ddd6a5f0f08a499ee42aa7442aea583702f6057',
+}
+UPSTREAM = {
+    'tracker': ('Danielw412/AI-usage-tracker', ['server/analytics.ts', 'server/threadUsage.ts',
+                                             'server/codex/normalize.ts']),
+    'monitor': ('tabztggg/codex-monitor', ['server/src', 'shared']),
+}
+FILES = (
+    'package.json', 'package-lock.json', 'versions.json', 'ops/patch-monitor.py',
+    'analysis.mjs', 'ccusage.mjs', 'config.mjs', 'history.mjs', 'quota.mjs', 'scan.mjs',
+    'server.mjs', 'store.mjs', 'web/index.html', 'web/style.css', 'web/app.js',
+    'tests/core.test.mjs', 'tests/smoke.test.mjs',
+)
+LOCAL = build_opener(ProxyHandler({}))
+MARKER = '# Managed by codex-usage-dashboard deploy v1\n'
+
+
+def run(*cmd, cwd=None, env=None, quiet=False, timeout=300, check=True):
+    return subprocess.run([str(x) for x in cmd], cwd=cwd, env=env, text=True,
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE if quiet else None,
+                          stderr=subprocess.PIPE if quiet else None, check=check, timeout=timeout)
+
+
+def machine():
+    arch = {'x86_64':'x64', 'amd64':'x64', 'aarch64':'arm64', 'arm64':'arm64'}
+    return platform.system().lower() + '-' + arch.get(platform.machine().lower(), 'unknown')
+
+
+def node_tools(home):
+    node, npm = shutil.which('node'), shutil.which('npm')
+    if node and npm:
+        result = run(node, '-e', 'require("node:sqlite"); require("node:zlib").createZstdDecompress();'
+                     'if (+process.versions.node.split(".")[0]<24) process.exit(1);',
+                     quiet=True, check=False)
+        if result.returncode == 0:
+            return Path(node).resolve(), Path(npm)
+    key = machine()
+    if key not in NODE_HASHES:
+        raise ValueError('当前平台需要先提供 Node.js 24 和 npm。')
+    target = home / ('node-v' + NODE_VERSION + '-' + key)
+    if not target.exists():
+        print('本机缺少可用的 Node.js 24，正在下载并校验项目专用版本…')
+        ext = '.tar.gz' if key.startswith('darwin') else '.tar.xz'
+        url = f'https://nodejs.org/dist/v{NODE_VERSION}/{target.name}{ext}'
+        with tempfile.TemporaryDirectory(dir=home) as tmp:
+            archive = Path(tmp) / ('node' + ext)
+            digest = hashlib.sha256()
+            for attempt in range(3):
+                try:
+                    digest = hashlib.sha256()
+                    with urlopen(url, timeout=75) as src, archive.open('wb') as dest:
+                        while chunk := src.read(1024*1024):
+                            digest.update(chunk)
+                            dest.write(chunk)
+                    if digest.hexdigest() == NODE_HASHES[key]:
+                        break
+                    raise ValueError('Node.js 文件校验失败，已取消安装。')
+                except (URLError, TimeoutError):
+                    if attempt == 2:
+                        raise
+                    time.sleep(2)
+            run('tar', '-xf', archive, '-C', tmp)
+            (Path(tmp) / target.name).rename(target)
+    return target/'bin/node', target/'bin/npm'
+
+
+def download_env():
+    keys=('HOME','PATH','LANG','TMPDIR','HTTPS_PROXY','HTTP_PROXY','ALL_PROXY','NO_PROXY',
+          'https_proxy','http_proxy','all_proxy','no_proxy','SSL_CERT_FILE','SSL_CERT_DIR')
+    return {k:os.environ[k] for k in keys if k in os.environ}
+
+
+def checkout(dest, name, spec):
+    repo, paths = UPSTREAM[name]
+    sha = spec['commit']
+    if not re.fullmatch('[0-9a-f]{40}',sha):
+        raise ValueError('上游版本未固定。')
+    print(f'下载 {name} {spec["version"]} · {sha[:10]}')
+    env = {**download_env(), 'GIT_TERMINAL_PROMPT':'0', 'GIT_CONFIG_NOSYSTEM':'1',
+           'GIT_CONFIG_GLOBAL':os.devnull}
+    dest.mkdir(parents=True)
+    with tempfile.TemporaryDirectory(dir=dest.parent) as bare:
+        run('git','init','--bare','-q',bare,env=env)
+        for attempt in range(3):
+            fetch = run('git','-C',bare,'-c','http.version=HTTP/1.1','fetch','--depth=1',
+                        '--no-tags','--quiet',f'https://github.com/{repo}.git',sha,
+                        env=env,check=False,timeout=150)
+            if not fetch.returncode:
+                break
+            if attempt==2:
+                raise ValueError(f'无法获取 {repo}，请检查 GitHub 连接后重试。')
+            time.sleep(2**attempt)
+        if run('git','-C',bare,'rev-parse','FETCH_HEAD',quiet=True,env=env).stdout.strip()!=sha:
+            raise ValueError(f'{repo} 提交校验失败。')
+        run('git','--git-dir='+bare,'--work-tree='+str(dest),'checkout','-q',sha,
+            '--','package.json',*paths,cwd=dest,env=env)
+    if json.loads((dest/'package.json').read_text())['version']!=spec['version']:
+        raise ValueError(f'{name} 版本与清单不一致。')
+
+
+def runtime_env(node, codex, data, port):
+    # Pass only the environment needed by the server, never other CLI credentials.
+    return dict(HOME=str(Path.home()), PATH=str(node.parent)+':/usr/local/bin:/usr/bin:/bin',
+                CODEX_HOME=str(codex), DASHBOARD_DATA=str(data), TZ='Asia/Shanghai',
+                LANG='C.UTF-8', PORT=str(port), TSX_DISABLE_CACHE='1')
+
+
+def test_copy(path, node):
+    with tempfile.TemporaryDirectory() as tmp:
+        env=runtime_env(node,Path(tmp)/'codex',Path(tmp)/'data',0)
+        env['HOME']=tmp
+        result=run(node,'--import','tsx','--test','tests/core.test.mjs','tests/smoke.test.mjs',
+                   cwd=path,env=env,check=False,quiet=True,timeout=120)
+        if result.returncode:
+            print(result.stdout[-6000:],result.stderr[-1500:],file=sys.stderr)
+            raise ValueError('测试未通过，保留现有服务。')
+    print('采集、计算、报表和页面接口测试通过。')
+
+
+def prepare(home):
+    node,npm=node_tools(home)
+    node_version=run(node,'--version',quiet=True).stdout.strip()
+    fingerprint=hashlib.sha256((node_version+machine()).encode())
+    for name in ('deploy',*FILES):
+        fingerprint.update(name.encode()+b'\0'+(ROOT/name).read_bytes())
+    releases=home/'releases'
+    releases.mkdir(exist_ok=True)
+    release=releases/fingerprint.hexdigest()[:20]
+    if release.is_dir():
+        print('复用已校验的本地版本。')
+        test_copy(release,node)
+        return node,release
+    if not shutil.which('git'):
+        raise ValueError('安装上游组件需要 Git，请先安装 Git。')
+    with tempfile.TemporaryDirectory(dir=releases,prefix='.prepare-') as tmp:
+        work=Path(tmp)/'app'
+        for name in FILES:
+            dest=work/name
+            dest.parent.mkdir(parents=True,exist_ok=True)
+            shutil.copyfile(ROOT/name,dest)
+        specs=json.loads((work/'versions.json').read_text())
+        for name in UPSTREAM:
+            checkout(work/'vendor'/name,name,specs[name])
+        run(sys.executable,'ops/patch-monitor.py',cwd=work)
+        env={**download_env(),'PATH':str(node.parent)+os.pathsep+os.environ['PATH'],
+             'npm_config_userconfig':os.devnull, 'npm_config_update_notifier':'false'}
+        print('根据锁文件安装运行依赖，跳过安装脚本…')
+        run(npm,'ci','--ignore-scripts','--no-audit','--no-fund','--include=optional',
+            '--registry=https://registry.npmjs.org','--fetch-retries=2',cwd=work,env=env)
+        installed=run(work/'node_modules/.bin/ccusage','--version',cwd=work,
+                      env={'PATH':env['PATH'],'HOME':str(work),'CCUSAGE_OFFLINE':'1'},quiet=True)
+        if installed.stdout.strip().split()[-1]!=specs['ccusage']['version']:
+            raise ValueError('ccusage 版本与清单不一致。')
+        test_copy(work,node)
+        work.rename(release)
+    return node,release
+
+
+def free(port):
+    with socket.socket() as s:
+        try:
+            s.bind(('127.0.0.1',port))
+            return True
+        except OSError:
+            return False
+
+
+def health(port, timeout=45):
+    base=f'http://127.0.0.1:{port}'
+    deadline=time.monotonic()+timeout
+    while time.monotonic()<deadline:
+        try:
+            with LOCAL.open(base+'/api/status',timeout=4) as f:
+                status=json.load(f)
+            with LOCAL.open(base+'/api/report?range=today',timeout=4) as f:
+                report=json.load(f)
+            if ('quota' in status and 'summary' in report and 'sourceVersions' in status
+                    and set(status['sourceVersions'])=={'tracker','monitor','ccusage'}):
+                print(f'看板地址   {base}/')
+                if not status.get('monitor') or status['monitor'].get('scanning'):
+                    print('正在建立日志索引，首次扫描可能需要几分钟。')
+                elif status['monitor'].get('failed') or status['monitor'].get('errors'):
+                    print('部分或全部日志未能读取，请检查 Codex 会话目录。')
+                elif not status['monitor'].get('files'):
+                    print('还没有本机会话。完成一次 Codex 任务后会自动更新。')
+                else:
+                    print('本机日志已检查。' if not status['monitor'].get('stale') else '日志较久未更新，请检查采集状态。')
+                if not status['quota'].get('at') or status['quota'].get('error'):
+                    print('额度暂未更新。可先查看本机用量，详情见「数据来源」。')
+                else:
+                    print('已收到账号额度记录。')
+                cc=status.get('ccusage') or {}
+                if cc.get('error') or cc.get('stale'):
+                    print('离线报表需要检查，请查看「数据来源」。')
+                elif cc.get('at'):
+                    print('离线报表已生成。')
+                else:
+                    print('首次离线报表将在后台生成。')
+                return
+        except (OSError,ValueError,KeyError):
+            pass
+        time.sleep(.5)
+    raise ValueError('看板接口未就绪，请检查服务日志。')
+
+
+def save(path, text):
+    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as tmp:
+        tmp.write(text)
+    os.replace(tmp.name, path)
+
+
+def systemctl(*args, check=True):
+    result=run('systemctl','--user',*args,quiet=True,check=False,timeout=60)
+    if check and result.returncode:
+        raise ValueError(result.stderr.strip() or '用户服务操作失败，请检查 systemctl --user。')
+    return result
+
+
+def unit_paths(home, suffix):
+    if platform.system()!='Linux' or not shutil.which('systemctl') or systemctl('show','--property=Version',check=False).returncode:
+        raise ValueError('未连接到 systemd 用户服务。可运行 python3 deploy --foreground 在当前终端使用。')
+    config=Path(os.environ.get('XDG_CONFIG_HOME') or Path.home()/'.config').resolve()/'systemd/user'
+    daily='codex-usage-ccusage'+suffix
+    units=[config/('codex-usage-dashboard'+suffix+'.service'),
+           config/(daily+'.service'),config/(daily+'.timer')]
+    marker=MARKER+'# '+str(home)+'\n'
+    for path in units:
+        found=systemctl('show','--property=FragmentPath','--value',path.name).stdout.strip()
+        if (path.is_symlink() or (found and Path(found)!=path)
+                or (path.exists() and not path.read_text().startswith(marker))):
+            raise ValueError(f'已有同名服务 {path.name}，未改动。可用 --instance second 单独安装。')
+    return marker, units
+
+
+def describe_units(marker, units, release, node, env):
+    def escape(value):
+        return str(value).replace('%','%%')
+    def quote(value):
+        return '"'+escape(value).replace('\\','\\\\').replace('"','\\"')+'"'
+    common='\n'.join(f'Environment={quote(k+"="+v)}' for k,v in env.items())
+    common+=f"""
+WorkingDirectory={escape(release)}
+UMask=0077
+NoNewPrivileges=yes
+PrivateUsers=yes
+ReadOnlyPaths=-{escape(env['CODEX_HOME'])}
+"""
+    executable=quote(str(node).replace('$','$$'))
+    return [marker+f"""[Unit]
+Description=Codex Usage Dashboard
+
+[Service]
+{common}ExecStart={executable} --import tsx server.mjs
+Restart=on-failure
+RestartSec=8
+Nice=8
+
+[Install]
+WantedBy=default.target
+""",marker+f"""[Unit]
+Description=Codex Usage Dashboard daily offline reports
+
+[Service]
+Type=oneshot
+{common}ExecStart={executable} ccusage.mjs
+TimeoutStartSec=46min
+Nice=15
+CPUQuota=200%
+""",marker+f"""[Unit]
+Description=Codex Usage Dashboard report schedule
+
+[Timer]
+OnCalendar=*-*-* 04:40:00 Asia/Shanghai
+Persistent=yes
+Unit={units[1].name}
+
+[Install]
+WantedBy=timers.target
+"""]
+
+
+def activate(managed, node, release, env, settings, config):
+    marker,units=managed
+    web,report,timer=units
+    web.parent.mkdir(parents=True,exist_ok=True)
+    old={path:path.read_text() if path.exists() else None for path in units}
+    names=[web.name,timer.name]
+    enabled=[n for n in names if systemctl('is-enabled',n,check=False).returncode==0]
+    running=[n for n in names if systemctl('is-active',n,check=False).returncode==0]
+    wanted=describe_units(marker,units,release,node,env)
+    unchanged=all(old[p]==content for p,content in zip(units,wanted))
+    try:
+        if not unchanged:
+            for path,content in zip(units,wanted):
+                save(path,content)
+            systemctl('daemon-reload')
+        systemctl('enable',*names)
+        systemctl('start' if unchanged else 'restart',*names)
+        health(config['port'])
+        for name in names:
+            systemctl('is-active',name)
+        save(settings,json.dumps(config,ensure_ascii=False)+'\n')
+    except (Exception,KeyboardInterrupt):
+        print('安装未完成，正在恢复原服务。',file=sys.stderr)
+        for name in names:
+            if name not in running:
+                systemctl('stop',name,check=False)
+            if name not in enabled:
+                systemctl('disable',name,check=False)
+        for path,content in old.items():
+            if content is None:
+                path.unlink(missing_ok=True)
+            else:
+                save(path,content)
+        systemctl('daemon-reload',check=False)
+        for name in running:
+            systemctl('restart',name,check=False)
+        raise
+    if not unchanged or web.name not in running:
+        if systemctl('start','--no-block',report.name,check=False).returncode:
+            print('首次报表未能启动，请检查 '+report.name+' 的日志。')
+    print(f'已启用用户服务 {web.name} 和 {timer.name}。')
+    if shutil.which('loginctl'):
+        linger=run('loginctl','show-user',str(os.getuid()),'-p','Linger','--value',quiet=True,check=False)
+        if linger.stdout.strip()=='yes':
+            print('本机允许用户服务在退出登录后继续运行。')
+        else:
+            print('服务随用户登录启动。如需退出登录后继续运行，请查看 DEPLOY.md 中的说明。')
+
+
+def foreground(node, release, env, settings, config):
+    def interrupt(*_):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM,interrupt)
+    children=[]
+    try:
+        server=subprocess.Popen([node,'--import','tsx','server.mjs'],cwd=release,env=env)
+        children.append(server)
+        health(config['port'])
+        save(settings,json.dumps(config,ensure_ascii=False)+'\n')
+        print('前台运行中，按 Ctrl+C 停止。')
+        last=None
+        report=None
+        while server.poll() is None:
+            # Advance at 04:40 in Shanghai, including after sleep.
+            period=int((time.time()+8*3600-4*3600-40*60)//86400)
+            if period!=last and (not report or report.poll() is not None):
+                last=period
+                report=subprocess.Popen([node,'ccusage.mjs'],cwd=release,env=env,start_new_session=True)
+                children[:]=[server,report]
+            time.sleep(2)
+        raise ValueError('看板进程已退出，请查看上方日志。')
+    finally:
+        for proc in children:
+            if proc.poll() is None:
+                with contextlib.suppress(ProcessLookupError):
+                    if proc is server:
+                        proc.terminate()
+                    else:
+                        os.killpg(proc.pid,signal.SIGTERM)
+                try:
+                    proc.wait(timeout=6)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+
+
+def main():
+    os.umask(0o077)
+    sys.stdout.reconfigure(line_buffering=True)
+    parser=argparse.ArgumentParser(description='为当前用户安装或更新 Codex 用量看板。')
+    action=parser.add_mutually_exclusive_group()
+    action.add_argument('--check',action='store_true',help='准备依赖并用临时样例测试，不启动常驻服务')
+    action.add_argument('--foreground',action='store_true',help='在当前终端运行，不安装 systemd 用户服务')
+    action.add_argument('--status',action='store_true',help='检查已安装的看板和数据接口')
+    action.add_argument('--remove-services',action='store_true',help='移除本安装器创建的服务，保留数据')
+    parser.add_argument('--instance',default='',help='独立实例名，例如 second')
+    parser.add_argument('--port',type=int,help='指定本机端口，默认从 18893 开始选择空闲端口')
+    args=parser.parse_args()
+    if os.geteuid()==0 and not args.check:
+        raise ValueError('请用日常使用 Codex 的普通账号运行，无需 sudo。')
+    if args.instance and not re.fullmatch('[a-z0-9][a-z0-9-]{0,29}',args.instance):
+        raise ValueError('实例名仅限小写字母、数字和短横线，长度不超过 30。')
+    if args.port is not None and not 1024<=args.port<=65535:
+        raise ValueError('请选择 1024 到 65535 之间的端口。')
+    suffix='-'+args.instance if args.instance else ''
+    home=Path(os.environ.get('XDG_DATA_HOME') or Path.home()/'.local/share').resolve()/('codex-usage-dashboard'+suffix)
+    settings=home/'settings.json'
+    if home.is_symlink() or settings.is_symlink() or (home/'data').is_symlink():
+        raise ValueError('安装位置存在符号链接，请更换实例名。')
+    config=json.loads(settings.read_text()) if settings.exists() else {}
+    if args.status:
+        if not config:
+            raise ValueError('尚未找到这个实例，请先执行 python3 deploy。')
+        health(config['port'],5)
+        print('数据目录   '+str(home/'data'))
+        return
+    codex=Path(os.environ.get('CODEX_HOME') or config.get('codex') or Path.home()/'.codex').expanduser().resolve()
+    if home==codex or codex in home.parents or home in codex.parents:
+        raise ValueError('请将安装目录与 Codex 目录分开。')
+    if any(re.search(r'[\x00-\x1f]',str(p)) for p in (home,codex,Path.home())):
+        raise ValueError('路径不能含控制字符。')
+    if config.get('codex',str(codex))!=str(codex) and not (args.check or args.remove_services):
+        raise ValueError('这个实例使用另一个 Codex 目录。请使用 --instance 区分不同的会话目录。')
+    managed=None if args.foreground or args.check else unit_paths(home,suffix)
+    if args.remove_services and not any(p.exists() for p in managed[1]):
+        print('未找到本安装器创建的服务。')
+        return
+    home.mkdir(mode=0o700,parents=True,exist_ok=True)
+    with (home/'.install.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError('此实例已有安装任务或前台进程在运行。') from None
+        if args.remove_services:
+            web,report,timer=managed[1]
+            for unit in (timer,web,report):
+                if unit.exists():
+                    systemctl('stop',unit.name)
+                    if unit!=report:
+                        systemctl('disable',unit.name)
+                    unit.unlink()
+            systemctl('daemon-reload')
+            print('已移除用户服务。程序和历史数据已保留。')
+            return
+        if args.check:
+            prepare(home)
+            print('自检通过，未启用服务。')
+            return
+        port=args.port or config.get('port') or next((p for p in range(18893,18994) if free(p)),None)
+        active=managed and systemctl('is-active',managed[1][0].name,check=False).returncode==0
+        if not port or not free(port) and not (active and config.get('port')==port):
+            raise ValueError('端口被占用，请用 --port 指定其他端口。未停止任何进程。')
+        if args.foreground and config and shutil.which('systemctl') and systemctl(
+                'is-active','codex-usage-dashboard'+suffix+'.service',check=False).returncode==0:
+            raise ValueError('此实例已在后台运行，可用 --status 查看地址。')
+        node,release=prepare(home)
+        (home/'data').mkdir(mode=0o700,exist_ok=True)
+        print('数据目录   '+str(home/'data'))
+        env=runtime_env(node,codex,home/'data',port)
+        config={'port':port,'codex':str(codex)}
+        if args.foreground:
+            foreground(node,release,env,settings,config)
+        else:
+            activate(managed,node,release,env,settings,config)
+
+
+if __name__=='__main__':
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (OSError,ValueError,subprocess.SubprocessError) as exc:
+        print('未完成。'+str(exc),file=sys.stderr)
+        sys.exit(1)
