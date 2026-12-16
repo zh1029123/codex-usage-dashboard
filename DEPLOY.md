@@ -70,9 +70,21 @@ loginctl show-user "$(id -u)" -p Linger
 | 估算 | 同期活动按可用的模型价格权重分摊周额度。缺价时该时段统一按 Token 权重分摊。无法分配的部分单列。API 等价成本用于比较，不代表订阅账单。 |
 | 离线报表 | [ccusage](https://github.com/ccusage/ccusage) 用离线模式独立读取日志，生成每日、每月和会话统计。看板对照已结束的日期，显示统计差异。两套结果不会相加。 |
 
-上游版本见 [versions.json](versions.json) 和 [package-lock.json](package-lock.json)。Tracker 和 Monitor 仅作为组件使用，不启动它们的独立 Web 服务。兼容补丁只写入下载的 Monitor 副本，第三方项目遵循各自的许可证。
+上游版本见 [versions.json](versions.json) 和 [package-lock.json](package-lock.json)。Tracker 和 Monitor 仅作为组件使用，不启动它们的独立 Web 服务。兼容补丁只写入下载的 Monitor 副本。许可状态见下节。
 
 运行期间只在本机分析数据。看板通过本地 Codex 接口查询账号额度，由 Codex 自身处理账号请求。看板使用账号摘要区分额度历史，不把邮箱发给前端。本机日志可能跨越多个登录账号，Token 统计反映整个会话目录。项目名称、会话标题、统计缓存与截图仍应视作私人信息。
+
+## 第三方组件与许可范围
+
+本说明记录第三方来源，不为本仓库代码或第三方组件新增授权。不能从仓库公开或能安装推断可再分发。
+
+| 组件 | 当前用法和许可情况 |
+| --- | --- |
+| [AI Usage Tracker](https://github.com/Danielw412/AI-usage-tracker) | 安装器按 [固定提交](https://github.com/Danielw412/AI-usage-tracker/commit/4a98ff5aed4cc2af62c27585fabdcc356b761e52)下载所需文件。上游当前主分支有 [MIT 许可证](https://github.com/Danielw412/AI-usage-tracker/blob/main/LICENSE)；固定提交本身的授权及声明需核实，不能以最新版替代。 |
+| [codex-monitor](https://github.com/tabztggg/codex-monitor) | 安装器按 [固定提交](https://github.com/tabztggg/codex-monitor/commit/dc759adc4280f7cd10607cb1cf06f656de56f405)下载，并用 `ops/patch-monitor.py` 修改本地副本。固定提交的 README 说明没有 LICENSE，也不声称使用 MIT 或 Apache。当前未核实该版本的再分发许可，不要把下载的副本或补丁产物当作本项目授权的一部分。 |
+| [ccusage](https://github.com/ccusage/ccusage) 及 npm 依赖 | 依照 `package-lock.json` 获取，不包含在源码仓库内；各依赖遵循其原许可。 |
+
+如果将依赖或修改过的副本打进发行包，需要先确认相应版本的许可，并保留要求的声明。此说明不改变安装行为。
 
 ## 再次分享源码
 
