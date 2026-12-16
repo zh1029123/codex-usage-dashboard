@@ -8,7 +8,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 ALLOWED = set("""
-.gitignore README.md DEPLOY.md deploy package.json package-lock.json versions.json
+.gitignore LICENSE README.md DEPLOY.md deploy package.json package-lock.json versions.json
 analysis.mjs ccusage.mjs config.mjs history.mjs quota.mjs scan.mjs server.mjs store.mjs
 web/app.js web/index.html web/style.css ops/patch-monitor.py ops/check-share.py
 tests/core.test.mjs tests/smoke.test.mjs
